@@ -2,7 +2,6 @@ import 'dart:async';
 import 'package:get/get.dart';
 import 'package:wifi_scan/wifi_scan.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart' as blue;
-import 'package:permission_handler/permission_handler.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../global_widgets/config.dart';
@@ -10,19 +9,14 @@ import '../helper/logger.dart';
 import '../models/device_model.dart';
 import '../services/wifi_service.dart';
 import '../services/bluetooth_service.dart';
+import '../services/permission_manager.dart';
 import '../controllers/notification_controller.dart';
-import 'dart:io' show Platform;
 import 'dart:convert';
 
 class DeviceController extends GetxController {
-  final List<String> allowedMacAddresses = [
-    '3c:64:cf:a6:2b:d0',
-    '3c:64:cf:a6:2b:ce',
-    '3c:64:cf:a6:31:6e',
-    '3c:64:cf:a6:31:70',
-    '3c:64:cf:a5:fc:48',
-    '3c:64:cf:a5:fc:46',
-  ];
+  /// Registered Wi-Fi access points, delegated to the configurable registry
+  /// in [AppConfig] instead of a second hardcoded copy.
+  List<String> get allowedMacAddresses => AppConfig.allowedWifiBssids.keys.toList();
 
   final RxList<DeviceModel> wifiDevices = <DeviceModel>[].obs;
   final RxList<DeviceModel> bleDevices = <DeviceModel>[].obs;
@@ -41,6 +35,7 @@ class DeviceController extends GetxController {
   @override
   void onInit() {
     super.onInit();
+    AppConfig.loadRegistry();
     _initializeServices();
     _loadStoredDevices();
     _loadFilterPreference();
@@ -92,36 +87,15 @@ class DeviceController extends GetxController {
 
   Future<void> _requestPermissions() async {
     try {
-      if (Platform.isAndroid) {
-        final statuses = await [
-          Permission.bluetoothScan,
-          Permission.bluetoothConnect,
-          Permission.locationWhenInUse,
-        ].request();
-        if (statuses.values.any((status) => status.isDenied)) {
-          logger.e('Required permissions denied: $statuses');
-          _notificationController.showStatusNotification(
-            'Permissions Denied',
-            'Please grant Bluetooth and location permissions.',
-          );
-          if (statuses.values.any((status) => status.isPermanentlyDenied)) {
-            await openAppSettings();
-          }
-        }
-      } else if (Platform.isIOS) {
-        final statuses = await [
-          Permission.bluetooth,
-          Permission.locationWhenInUse,
-        ].request();
-        if (statuses.values.any((status) => status.isDenied)) {
-          logger.e('Required permissions denied: $statuses');
-          _notificationController.showStatusNotification(
-            'Permissions Denied',
-            'Please grant Bluetooth and location permissions.',
-          );
-          if (statuses.values.any((status) => status.isPermanentlyDenied)) {
-            await openAppSettings();
-          }
+      final bluetoothStatus = await PermissionManager.requestBluetoothPermissions();
+      if (bluetoothStatus != AppPermissionStatus.granted) {
+        logger.e('Required Bluetooth/location permissions denied: $bluetoothStatus');
+        _notificationController.showStatusNotification(
+          'Permissions Denied',
+          'Please grant Bluetooth and location permissions.',
+        );
+        if (bluetoothStatus == AppPermissionStatus.permanentlyDenied) {
+          await PermissionManager.openSettings();
         }
       }
       if (!await Geolocator.isLocationServiceEnabled()) {
@@ -428,41 +402,20 @@ class DeviceController extends GetxController {
         _updateWifiDevices(wifiResults);
       }
 
-      if (Platform.isAndroid) {
-        final statuses = await [
-          Permission.bluetoothScan,
-          Permission.bluetoothConnect,
-        ].request();
-        if (statuses.values.every((status) => status.isGranted) &&
-            await BluetoothService.isBluetoothEnabled()) {
-          isBluetoothEnabled.value = true;
-          // await blue.FlutterBluePlus.stopScan();
-          if (selectedFilter.value == 'ble_device') {
-            final bluetoothResults = await BluetoothService.scanBluetoothDevices();
-            _updateBluetoothDevices(bluetoothResults);
-          }
-        } else {
-          isBluetoothEnabled.value = false;
-          _notificationController.showStatusNotification(
-            'Bluetooth Disabled or Permissions Denied',
-            'Please enable Bluetooth and grant permissions.',
-          );
+      final bluetoothStatus = await PermissionManager.bluetoothPermissionStatus();
+      if (bluetoothStatus == AppPermissionStatus.granted &&
+          await BluetoothService.isBluetoothEnabled()) {
+        isBluetoothEnabled.value = true;
+        if (selectedFilter.value == 'ble_device') {
+          final bluetoothResults = await BluetoothService.scanBluetoothDevices();
+          _updateBluetoothDevices(bluetoothResults);
         }
-      } else if (Platform.isIOS) {
-        if (await BluetoothService.isBluetoothEnabled()) {
-          isBluetoothEnabled.value = true;
-          // await blue.FlutterBluePlus.stopScan();
-          if (selectedFilter.value == 'ble_device') {
-            final bluetoothResults = await BluetoothService.scanBluetoothDevices();
-            _updateBluetoothDevices(bluetoothResults);
-          }
-        } else {
-          isBluetoothEnabled.value = false;
-          _notificationController.showStatusNotification(
-            'Bluetooth Disabled',
-            'Please enable Bluetooth to scan for devices.',
-          );
-        }
+      } else {
+        isBluetoothEnabled.value = false;
+        _notificationController.showStatusNotification(
+          'Bluetooth Disabled or Permissions Denied',
+          'Please enable Bluetooth and grant permissions.',
+        );
       }
     } catch (e) {
       logger.e('Error performing manual scan: $e');

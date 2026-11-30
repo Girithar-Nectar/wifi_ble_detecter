@@ -1,13 +1,14 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'package:flutter_blue_plus/flutter_blue_plus.dart';
-import 'package:permission_handler/permission_handler.dart';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart' hide BluetoothService;
+import 'package:flutter_blue_plus/flutter_blue_plus.dart' as fbp show BluetoothService;
 import '../global_widgets/config.dart';
 import '../models/device_model.dart';
 import '../helper/logger.dart';
+import 'permission_manager.dart';
 
 class BluetoothService {
-  static bool _isRequestingPermissions = false;
+  static StreamSubscription<List<ScanResult>>? _scanResultsSubscription;
 
   static Future<bool> isBluetoothEnabled() async {
     try {
@@ -32,48 +33,6 @@ class BluetoothService {
     return _calculateDistance(rssi) <= AppConfig.rangeThreshold && rssi > -80;
   }
 
-  static Future<bool> _checkBluetoothPermissions() async {
-    try {
-      final statuses = await Future.wait([
-        Permission.bluetoothScan.status,
-        Permission.bluetoothConnect.status,
-        Permission.locationWhenInUse.status,
-      ]);
-      final allGranted = statuses.every((status) => status.isGranted);
-      logger.i('Bluetooth permissions: $statuses');
-      return allGranted;
-    } catch (e) {
-      logger.e('Error checking Bluetooth permissions: $e');
-      return false;
-    }
-  }
-
-  static Future<bool> _requestBluetoothPermissions() async {
-    if (_isRequestingPermissions) return false;
-    _isRequestingPermissions = true;
-
-    try {
-      final statuses = await [
-        Permission.bluetoothScan,
-        Permission.bluetoothConnect,
-        Permission.locationWhenInUse,
-      ].request();
-      final allGranted = statuses.values.every((status) => status.isGranted);
-      if (statuses.values.any((status) => status.isPermanentlyDenied)) {
-        logger.e('Bluetooth permissions permanently denied.');
-        await openAppSettings();
-        return await _checkBluetoothPermissions();
-      }
-      logger.i('Bluetooth permissions after request: $statuses');
-      return allGranted;
-    } catch (e) {
-      logger.e('Error requesting Bluetooth permissions: $e');
-      return false;
-    } finally {
-      _isRequestingPermissions = false;
-    }
-  }
-
   static Future<List<DeviceModel>> scanBluetoothDevices() async {
     List<DeviceModel> devices = [];
 
@@ -82,8 +41,10 @@ class BluetoothService {
       return devices;
     }
 
-    if (!await _checkBluetoothPermissions()) {
-      if (!await _requestBluetoothPermissions()) {
+    var permissionStatus = await PermissionManager.bluetoothPermissionStatus();
+    if (permissionStatus != AppPermissionStatus.granted) {
+      permissionStatus = await PermissionManager.requestBluetoothPermissions();
+      if (permissionStatus != AppPermissionStatus.granted) {
         logger.e('Bluetooth permissions denied');
         return devices;
       }
@@ -96,17 +57,22 @@ class BluetoothService {
     }
 
     try {
-      // await FlutterBluePlus.stopScan();
+      await stopScan();
       await FlutterBluePlus.startScan(
         timeout: AppConfig.scanTimeout,
 
         androidScanMode: AndroidScanMode.lowLatency, // Changed to lowLatency for better detection
         continuousUpdates: true,
-        androidCheckLocationServices: true,
-        androidUsesFineLocation: true,
+        // The manifest declares BLUETOOTH_SCAN as neverForLocation (we only
+        // use scan results for proximity, never position), so this plugin
+        // check — which would otherwise refuse to scan whenever the
+        // device's Location Services toggle is off — is unnecessary and
+        // was the actual reason BLE detection stopped working with GPS off.
+        androidCheckLocationServices: false,
+        androidUsesFineLocation: false,
       );
 
-      final subscription = FlutterBluePlus.scanResults.listen((results) {
+      _scanResultsSubscription = FlutterBluePlus.scanResults.listen((results) {
         for (var result in results) {
           final mac = result.device.remoteId.toString().toLowerCase();
           if (result.rssi == 0 || !AppConfig.allowedBleMacAddresses.containsKey(mac)) {
@@ -139,20 +105,103 @@ class BluetoothService {
       });
 
       await Future.delayed(AppConfig.scanTimeout);
-      // subscription.cancel();
-      // await FlutterBluePlus.stopScan();
       logger.i('BLE scan completed. Found ${devices.length} devices');
     } catch (e) {
       logger.e('Error scanning BLE devices: $e');
+    } finally {
+      await stopScan();
     }
 
     return devices;
+  }
+
+  /// Cancels any in-flight scan and its results subscription. Safe to call
+  /// even when nothing is scanning.
+  static Future<void> stopScan() async {
+    try {
+      await _scanResultsSubscription?.cancel();
+      _scanResultsSubscription = null;
+      if (FlutterBluePlus.isScanningNow) {
+        await FlutterBluePlus.stopScan();
+      }
+    } catch (e) {
+      logger.e('Error stopping BLE scan: $e');
+    }
   }
 
   static Stream<List<DeviceModel>> startBluetoothScanning() {
     return Stream.periodic(AppConfig.scanInterval, (_) => null).asyncMap((_) async {
       return await scanBluetoothDevices();
     });
+  }
+
+  /// Connects to [device] with a timeout, guarding against hanging forever
+  /// when a device goes out of range mid-connect.
+  static Future<BluetoothDevice?> connect(
+    DeviceModel device, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    try {
+      final bluetoothDevice = BluetoothDevice.fromId(device.id);
+      await bluetoothDevice.connect(timeout: timeout);
+      logger.i('Connected to ${device.name} (${device.id})');
+      return bluetoothDevice;
+    } catch (e) {
+      logger.e('Error connecting to ${device.name}: $e');
+      return null;
+    }
+  }
+
+  static Future<void> disconnect(BluetoothDevice device) async {
+    try {
+      await device.disconnect();
+      logger.i('Disconnected from ${device.remoteId}');
+    } catch (e) {
+      logger.e('Error disconnecting from ${device.remoteId}: $e');
+    }
+  }
+
+  static Future<List<fbp.BluetoothService>> discoverServices(
+    BluetoothDevice device,
+  ) async {
+    try {
+      return await device.discoverServices();
+    } catch (e) {
+      logger.e('Error discovering services for ${device.remoteId}: $e');
+      return [];
+    }
+  }
+
+  static Future<List<int>?> readCharacteristic(
+    BluetoothCharacteristic characteristic,
+  ) async {
+    try {
+      if (!characteristic.properties.read) {
+        logger.w('Characteristic ${characteristic.uuid} is not readable');
+        return null;
+      }
+      return await characteristic.read();
+    } catch (e) {
+      logger.e('Error reading characteristic ${characteristic.uuid}: $e');
+      return null;
+    }
+  }
+
+  static Future<Stream<List<int>>?> subscribeToNotifications(
+    BluetoothCharacteristic characteristic,
+  ) async {
+    try {
+      if (!characteristic.properties.notify &&
+          !characteristic.properties.indicate) {
+        logger.w('Characteristic ${characteristic.uuid} has no notify/indicate property');
+        return null;
+      }
+      await characteristic.setNotifyValue(true);
+      return characteristic.onValueReceived;
+    } catch (e) {
+      logger.e('Error subscribing to characteristic ${characteristic.uuid}: $e');
+      return null;
+    }
   }
 
   static String getSignalStrengthDescription(int rssi) {

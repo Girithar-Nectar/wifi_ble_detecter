@@ -37,7 +37,7 @@ class NotificationController extends GetxController {
     );
 
     await _notifications.initialize(
-      initializationSettings,
+      settings: initializationSettings,
       onDidReceiveNotificationResponse: _onNotificationTapped,
     );
 
@@ -149,10 +149,10 @@ class NotificationController extends GetxController {
     final message = '$deviceName ($deviceType) is nearby at approximately $distance meters';
     logger.i('Showing in-range notification: $message (ID: $notificationId)');
     await _notifications.show(
-      notificationId,
-      'Device Detected!',
-      message,
-      details,
+      id: notificationId,
+      title: 'Device Detected!',
+      body: message,
+      notificationDetails: details,
       payload: 'in_range_$deviceName',
     );
 
@@ -188,10 +188,10 @@ class NotificationController extends GetxController {
     final message = '$deviceName ($deviceType) is no longer nearby';
     logger.i('Showing out-of-range notification: $message (ID: $notificationId)');
     await _notifications.show(
-      notificationId,
-      'Device Out of Range',
-      message,
-      details,
+      id: notificationId,
+      title: 'Device Out of Range',
+      body: message,
+      notificationDetails: details,
       payload: 'out_of_range_$deviceName',
     );
 
@@ -227,10 +227,10 @@ class NotificationController extends GetxController {
     final message = '$beaconName beacon is nearby at approximately $distance meters';
     logger.i('Showing beacon notification: $message (ID: $notificationId)');
     await _notifications.show(
-      notificationId,
-      'BLE Beacon Detected!',
-      message,
-      details,
+      id: notificationId,
+      title: 'BLE Beacon Detected!',
+      body: message,
+      notificationDetails: details,
       payload: 'beacon_$beaconName',
     );
 
@@ -264,10 +264,10 @@ class NotificationController extends GetxController {
     final notificationId = _generateNotificationId(title, 'status_${DateTime.now().millisecondsSinceEpoch}');
     logger.i('Showing status notification: $title - $body (ID: $notificationId)');
     await _notifications.show(
-      notificationId,
-      title,
-      body,
-      details,
+      id: notificationId,
+      title: title,
+      body: body,
+      notificationDetails: details,
     );
 
     _queueTtsMessage(notificationId, '$title: $body');
@@ -291,7 +291,7 @@ class NotificationController extends GetxController {
   }
 
   Future<void> cancelNotification(int id) async {
-    await _notifications.cancel(id);
+    await _notifications.cancel(id: id);
     if (_ttsMessages.containsKey(id)) {
       logger.i('Cancelling notification ID: $id');
       if (_currentTtsNotificationId == id && _isSpeaking) {

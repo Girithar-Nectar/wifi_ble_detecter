@@ -1,10 +1,21 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'package:wifi_scan/wifi_scan.dart';
-import 'package:permission_handler/permission_handler.dart';
+import 'package:wifi_iot/wifi_iot.dart';
 import '../global_widgets/config.dart';
 import '../models/device_model.dart';
 import '../helper/logger.dart';
+import 'permission_manager.dart';
+
+class ConnectedNetworkInfo {
+  final String? ssid;
+  final String? bssid;
+  final int? rssi;
+
+  const ConnectedNetworkInfo({this.ssid, this.bssid, this.rssi});
+
+  bool get isConnected => ssid != null && ssid!.isNotEmpty;
+}
 
 class WifiService {
   static double _calculateDistance(int rssi) {
@@ -20,28 +31,13 @@ class WifiService {
     return rssi > -65 && rssi <= AppConfig.maxRssi;
   }
 
-  static Future<bool> _checkLocationPermissions() async {
-    try {
-      final locationStatus = await Permission.locationWhenInUse.status;
-      if (locationStatus.isDenied) {
-        final newStatus = await Permission.locationWhenInUse.request();
-        if (newStatus.isPermanentlyDenied) {
-          logger.e('Location permission permanently denied');
-          await openAppSettings();
-          return false;
-        }
-        return newStatus.isGranted;
-      }
-      return locationStatus.isGranted;
-    } catch (e) {
-      logger.e('Error checking location permissions: $e');
-      return false;
-    }
-  }
-
   static Future<List<DeviceModel>> scanWifiNetworks() async {
     try {
-      if (!await _checkLocationPermissions()) {
+      var locationStatus = await PermissionManager.locationPermissionStatus();
+      if (locationStatus != AppPermissionStatus.granted) {
+        locationStatus = await PermissionManager.requestLocationPermission();
+      }
+      if (locationStatus != AppPermissionStatus.granted) {
         logger.e('Location permissions not granted for WiFi scanning');
         return [];
       }
@@ -98,5 +94,25 @@ class WifiService {
     if (distance <= 5) return 'Very Close (2-5m)';
     if (distance <= AppConfig.rangeThreshold) return 'Close (5-10m)';
     return 'Out of Range (> ${AppConfig.rangeThreshold}m)';
+  }
+
+  /// Info about the network the device is *currently connected to* (via
+  /// wifi_iot). This is deliberately separate from [scanWifiNetworks]: a
+  /// connected SSID/BSSID is NOT equivalent to a full nearby-AP scan and
+  /// must never be treated as proof of presence on its own.
+  static Future<ConnectedNetworkInfo> getConnectedNetworkInfo() async {
+    try {
+      final isEnabled = await WiFiForIoTPlugin.isEnabled();
+      if (isEnabled != true) {
+        return const ConnectedNetworkInfo();
+      }
+      final ssid = await WiFiForIoTPlugin.getSSID();
+      final bssid = await WiFiForIoTPlugin.getBSSID();
+      final rssi = await WiFiForIoTPlugin.getCurrentSignalStrength();
+      return ConnectedNetworkInfo(ssid: ssid, bssid: bssid, rssi: rssi);
+    } catch (e) {
+      logger.e('Error reading connected Wi-Fi network info: $e');
+      return const ConnectedNetworkInfo();
+    }
   }
 }

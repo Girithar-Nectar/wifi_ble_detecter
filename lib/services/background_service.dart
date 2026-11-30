@@ -1,11 +1,12 @@
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:workmanager/workmanager.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'package:geolocator/geolocator.dart';
 import '../global_widgets/config.dart';
 import '../services/bluetooth_service.dart';
 import '../services/wifi_service.dart';
+import '../services/permission_manager.dart';
+import '../services/proximity_state_tracker.dart';
 import '../models/device_model.dart';
 import '../helper/logger.dart';
 import 'dart:convert';
@@ -33,9 +34,17 @@ void callbackDispatcher() {
 Future<void> _performBackgroundDetection() async {
   logger.i('Starting background detection for ${Platform.isAndroid ? "Android" : "iOS"}');
   await _initializeBackgroundNotifications();
+  await AppConfig.loadRegistry();
 
   final prefs = await SharedPreferences.getInstance();
   final selectedFilter = prefs.getString('selected_filter') ?? 'wifi';
+
+  // The tracker's consecutive-detection/confirmation-window state must
+  // survive across runs: each Workmanager invocation executes in its own
+  // isolate with no shared memory with the previous run.
+  final tracker = ProximityStateTracker();
+  tracker.restoreFromJson(prefs.getString('proximity_tracker_state'));
+
   List<DeviceModel> storedDevices = [];
   try {
     final storedDevicesJson = prefs.getString('detected_devices');
@@ -48,25 +57,17 @@ Future<void> _performBackgroundDetection() async {
   }
 
   final notifications = FlutterLocalNotificationsPlugin();
-  final Map<String, bool> previousRangeState = {};
-  for (var device in storedDevices) {
-    previousRangeState['${device.id}_${device.type}'] = device.isInRange;
-  }
 
   List<DeviceModel> updatedDevices = [];
   if (selectedFilter == 'wifi') {
-    if (await Permission.locationWhenInUse.isGranted && await Geolocator.isLocationServiceEnabled()) {
+    final locationStatus = await PermissionManager.locationPermissionStatus();
+    if (locationStatus == AppPermissionStatus.granted &&
+        await Geolocator.isLocationServiceEnabled()) {
       try {
         final wifiDevices = await WifiService.scanWifiNetworks();
-        const allowedMacs = [
-          '3c:64:cf:a6:2b:d0',
-          '3c:64:cf:a6:2b:ce',
-          '3c:64:cf:a6:31:6e',
-          '3c:64:cf:a6:31:70',
-          '3c:64:cf:a5:fc:48',
-          '3c:64:cf:a5:fc:46',
-        ];
-        updatedDevices = wifiDevices.where((d) => allowedMacs.contains(d.id.toLowerCase())).toList();
+        final allowedBssids = AppConfig.allowedWifiBssids.keys.toSet();
+        updatedDevices =
+            wifiDevices.where((d) => allowedBssids.contains(d.id.toLowerCase())).toList();
       } catch (e) {
         logger.w('WiFi scanning failed: $e');
         await prefs.setString('last_scan_error', 'WiFi scan failed: $e');
@@ -76,10 +77,9 @@ Future<void> _performBackgroundDetection() async {
       await prefs.setString('last_scan_error', 'WiFi scan skipped: Missing location permissions');
     }
   } else if (selectedFilter == 'ble_device') {
-    final bluetoothPermissions = Platform.isAndroid
-        ? (await Permission.bluetoothScan.isGranted && await Permission.bluetoothConnect.isGranted)
-        : await Permission.bluetooth.isGranted;
-    if (bluetoothPermissions && await BluetoothService.isBluetoothEnabled()) {
+    final bluetoothStatus = await PermissionManager.bluetoothPermissionStatus();
+    if (bluetoothStatus == AppPermissionStatus.granted &&
+        await BluetoothService.isBluetoothEnabled()) {
       try {
         final bleDevices = await BluetoothService.scanBluetoothDevices();
         updatedDevices = bleDevices
@@ -95,108 +95,55 @@ Future<void> _performBackgroundDetection() async {
     }
   }
 
-  final currentMacs = updatedDevices.map((d) => d.id.toLowerCase()).toSet();
+  // Keep recently-seen devices alive for a short grace period even if a
+  // single scan pass missed them (noisy radio environments).
+  final currentIds = updatedDevices.map((d) => d.id.toLowerCase()).toSet();
   for (var device in storedDevices) {
-    if (device.type == selectedFilter && !currentMacs.contains(device.id.toLowerCase())) {
-      if (device.lastDetected != null && DateTime.now().difference(device.lastDetected!).inMinutes < 10) {
-        updatedDevices.add(device);
-      } else {
-        final deviceKey = '${device.id}_${device.type}';
-        if (previousRangeState[deviceKey] == true) {
-          final notificationId = _generateNotificationId(device.name, device.type == 'wifi' ? 'WiFi' : 'BLE Device');
-          await notifications.show(
-            notificationId,
-            'Device Out of Range',
-            '${device.name} (${device.type == 'wifi' ? 'WiFi' : 'BLE Device'}) is no longer nearby',
-            const NotificationDetails(
-              android: AndroidNotificationDetails(
-                'background_detection',
-                'Background Device Detection',
-                channelDescription: 'Notifications for background device detection',
-                importance: Importance.min,
-                priority: Priority.min,
-                showWhen: true,
-                enableVibration: true,
-                playSound: true,
-                icon: '@mipmap/ic_launcher',
-                onlyAlertOnce: true,
-              ),
-              iOS: DarwinNotificationDetails(
-                presentAlert: true,
-                presentBadge: true,
-                presentSound: true,
-              ),
-            ),
-            payload: 'out_of_range_${device.id}',
-          );
-          logger.i('Sent out-of-range notification for ${device.name} (ID: $notificationId)');
-        }
-      }
+    if (device.type == selectedFilter &&
+        !currentIds.contains(device.id.toLowerCase()) &&
+        device.lastDetected != null &&
+        DateTime.now().difference(device.lastDetected!).inMinutes < 10) {
+      updatedDevices.add(device);
     }
   }
 
-  for (final device in updatedDevices) {
-    final deviceKey = '${device.id}_${device.type}';
-    final wasInRange = previousRangeState[deviceKey] ?? false;
-    final isInRange = device.isInRange && device.distance != null && device.distance! <= AppConfig.rangeThreshold;
-
-    if (isInRange && !wasInRange && device.type == selectedFilter) {
-      final notificationId = _generateNotificationId(device.name, device.type == 'wifi' ? 'WiFi' : 'BLE Device');
-      await notifications.show(
-        notificationId,
-        'Background Detection',
-        '${device.name} (${device.type == 'wifi' ? 'WiFi' : 'BLE Device'}) detected at ~${device.distance?.toStringAsFixed(1)}m',
-        const NotificationDetails(
-          android: AndroidNotificationDetails(
-            'background_detection',
-            'Background Device Detection',
-            channelDescription: 'Notifications for background device detection',
-            importance: Importance.high,
-            priority: Priority.high,
-            showWhen: true,
-            enableVibration: true,
-            playSound: true,
-            icon: '@mipmap/ic_launcher',
-            onlyAlertOnce: true,
-          ),
-          iOS: DarwinNotificationDetails(
-            presentAlert: true,
-            presentBadge: true,
-            presentSound: true,
-          ),
+  final events = tracker.update(updatedDevices);
+  await prefs.setString('proximity_tracker_state', tracker.toJson());
+  for (final event in events) {
+    if (event.device.type != selectedFilter) continue;
+    final deviceLabel = event.device.type == 'wifi' ? 'WiFi' : 'BLE Device';
+    final notificationId = _generateNotificationId(event.device.name, deviceLabel);
+    final entered = event.type == ProximityEventType.entered;
+    await notifications.show(
+      id: notificationId,
+      title: entered ? 'Background Detection' : 'Device Out of Range',
+      body: entered
+          ? '${event.device.name} ($deviceLabel) detected at ~${event.device.distance?.toStringAsFixed(1)}m'
+          : '${event.device.name} ($deviceLabel) is no longer nearby',
+      notificationDetails: NotificationDetails(
+        android: AndroidNotificationDetails(
+          'background_detection',
+          'Background Device Detection',
+          channelDescription: 'Notifications for background device detection',
+          importance: entered ? Importance.high : Importance.min,
+          priority: entered ? Priority.high : Priority.min,
+          showWhen: true,
+          enableVibration: true,
+          playSound: true,
+          icon: '@mipmap/ic_launcher',
+          onlyAlertOnce: true,
         ),
-        payload: 'background_${device.id}',
-      );
-      logger.i('Sent in-range notification for ${device.name} (ID: $notificationId)');
-    } else if (!isInRange && wasInRange && device.type == selectedFilter) {
-      final notificationId = _generateNotificationId(device.name, device.type == 'wifi' ? 'WiFi' : 'BLE Device');
-      await notifications.show(
-        notificationId,
-        'Device Out of Range',
-        '${device.name} (${device.type == 'wifi' ? 'WiFi' : 'BLE Device'}) is no longer nearby',
-        const NotificationDetails(
-          android: AndroidNotificationDetails(
-            'background_detection',
-            'Background Device Detection',
-            channelDescription: 'Notifications for background device detection',
-            importance: Importance.min,
-            priority: Priority.min,
-            showWhen: true,
-            enableVibration: true,
-            playSound: true,
-            icon: '@mipmap/ic_launcher',
-            onlyAlertOnce: true,
-          ),
-          iOS: DarwinNotificationDetails(
-            presentAlert: true,
-            presentBadge: true,
-            presentSound: true,
-          ),
+        iOS: const DarwinNotificationDetails(
+          presentAlert: true,
+          presentBadge: true,
+          presentSound: true,
         ),
-        payload: 'out_of_range_${device.id}',
-      );
-      logger.i('Sent out-of-range notification for ${device.name} (ID: $notificationId)');
-    }
+      ),
+      payload: '${entered ? 'background' : 'out_of_range'}_${event.device.id}',
+    );
+    logger.i(
+      '${entered ? "Sent in-range" : "Sent out-of-range"} notification for ${event.device.name} (ID: $notificationId)',
+    );
   }
 
   final uniqueDevices = <String, DeviceModel>{};
@@ -226,7 +173,7 @@ Future<void> _initializeBackgroundNotifications() async {
 
   final notifications = FlutterLocalNotificationsPlugin();
   await notifications.initialize(
-    initializationSettings,
+    settings: initializationSettings,
     onDidReceiveNotificationResponse: (response) {
       logger.i('Background notification tapped: ${response.payload}');
     },
@@ -328,18 +275,8 @@ class BackgroundService {
   }
 
   static Future<void> requestPermissions() async {
-    if (Platform.isAndroid) {
-      await [
-        Permission.locationWhenInUse,
-        Permission.bluetoothScan,
-        Permission.bluetoothConnect,
-      ].request();
-    } else if (Platform.isIOS) {
-      await [
-        Permission.bluetooth,
-        Permission.locationWhenInUse,
-      ].request();
-    }
+    await PermissionManager.requestLocationPermission();
+    await PermissionManager.requestBluetoothPermissions();
     logger.i('Requested permissions for ${Platform.isAndroid ? "Android" : "iOS"}');
   }
 }
